@@ -416,40 +416,17 @@ class MailWP_Microsoft_Graph_OAuth {
             return new WP_Error('no_from_email', 'From email address not configured.');
         }
         
-        // Prepare recipients
-        $to_recipients = [];
-        if (is_array($email_data['to'])) {
-            foreach ($email_data['to'] as $email) {
-                $to_recipients[] = ['emailAddress' => ['address' => $email]];
-            }
-        } else {
-            $to_recipients[] = ['emailAddress' => ['address' => $email_data['to']]];
+        // Prepare recipients. wp_mail() accepts comma-separated strings
+        // ("a@x.com, b@y.com"), which WooCommerce uses for multiple recipients:
+        // each address must be its own Graph recipient.
+        $to_recipients  = $this->build_recipients($email_data['to'] ?? []);
+        $cc_recipients  = $this->build_recipients($email_data['cc'] ?? []);
+        $bcc_recipients = $this->build_recipients($email_data['bcc'] ?? []);
+
+        if (empty($to_recipients)) {
+            return new WP_Error('no_recipient', 'No valid recipient address.');
         }
-        
-        // Prepare CC recipients
-        $cc_recipients = [];
-        if (!empty($email_data['cc'])) {
-            if (is_array($email_data['cc'])) {
-                foreach ($email_data['cc'] as $email) {
-                    $cc_recipients[] = ['emailAddress' => ['address' => $email]];
-                }
-            } else {
-                $cc_recipients[] = ['emailAddress' => ['address' => $email_data['cc']]];
-            }
-        }
-        
-        // Prepare BCC recipients
-        $bcc_recipients = [];
-        if (!empty($email_data['bcc'])) {
-            if (is_array($email_data['bcc'])) {
-                foreach ($email_data['bcc'] as $email) {
-                    $bcc_recipients[] = ['emailAddress' => ['address' => $email]];
-                }
-            } else {
-                $bcc_recipients[] = ['emailAddress' => ['address' => $email_data['bcc']]];
-            }
-        }
-        
+
         // Determine content type
         $content_type = 'text';
         $message_content = $email_data['message'];
@@ -494,20 +471,11 @@ class MailWP_Microsoft_Graph_OAuth {
         }
 
         // Preserve Reply-To header
-        if (!empty($email_data['reply_to'])) {
-            $reply_to_recipients = [];
-            $reply_to_list = is_array($email_data['reply_to']) ? $email_data['reply_to'] : [$email_data['reply_to']];
-            foreach ($reply_to_list as $reply_to_entry) {
-                $parsed = $this->parse_email_address($reply_to_entry);
-                if ($parsed) {
-                    $reply_to_recipients[] = ['emailAddress' => $parsed];
-                }
-            }
-            if (!empty($reply_to_recipients)) {
-                $message['replyTo'] = $reply_to_recipients;
-            }
+        $reply_to_recipients = $this->build_recipients($email_data['reply_to'] ?? []);
+        if (!empty($reply_to_recipients)) {
+            $message['replyTo'] = $reply_to_recipients;
         }
-        
+
         // Attach files inline (base64). Files >= 3 MB are silently skipped:
         // the Microsoft Graph API /me/sendMail endpoint does not support payloads
         // larger than 4 MB, and the alternative (createUploadSession) requires
@@ -574,6 +542,42 @@ class MailWP_Microsoft_Graph_OAuth {
         return new WP_Error('graph_api_error', "Graph API error (HTTP $response_code): $error_message");
     }
     
+    /**
+     * Build a Graph API recipient list from a wp_mail-style value.
+     * Accepts a string or an array; each string may hold several
+     * comma-separated addresses ("a@x.com, Name <b@y.com>").
+     * Commas inside quoted display names are kept.
+     *
+     * @param string|array $value Raw recipients
+     * @return array List of ['emailAddress' => [...]] entries
+     */
+    private function build_recipients($value) {
+        $entries = is_array($value) ? $value : [$value];
+        $recipients = [];
+        $seen = [];
+
+        foreach ($entries as $entry) {
+            if (!is_string($entry) || trim($entry) === '') {
+                continue;
+            }
+            $parts = preg_split('/,(?=(?:[^"]*"[^"]*")*[^"]*$)/', $entry);
+            foreach ($parts as $part) {
+                $parsed = $this->parse_email_address($part);
+                if (!$parsed) {
+                    continue;
+                }
+                $key = strtolower($parsed['address']);
+                if (isset($seen[$key])) {
+                    continue;
+                }
+                $seen[$key] = true;
+                $recipients[] = ['emailAddress' => $parsed];
+            }
+        }
+
+        return $recipients;
+    }
+
     /**
      * Parse an email address string into a Graph API emailAddress object.
      * Handles both "email@example.com" and "Name <email@example.com>" formats.
